@@ -15,10 +15,6 @@
     lanIF = "lan";
     wanIF = "wan";
 
-    # Services reachable from the internet.
-    wanOpenTCPPorts = [ "ssh" "https" 22000 ];
-    wanOpenUDPPorts = [ 51820 ];
-
     networkDefs = {
       # The subnet occupied by network index 0. The vlan with `ip = i`
       # occupies this subnet shifted up by `i` subnets, e.g. `ip = 40`
@@ -30,6 +26,11 @@
           kind = "eth";
           macAddress = "02:00:00:83:00:01";
           description = "ISP uplink";
+
+          # Services reachable from the internet.
+          openTCPPorts = [ "ssh" "https" 22000 ];
+          openUDPPorts = [ 51820 ];
+
           networkdNetworkExtras = {
             networkConfig.DHCP = "ipv4";
           };
@@ -76,6 +77,10 @@
               ip  = 60;
               description = "Guest wifi";
               mayInitiateWith = { };
+
+              # Guests get DHCP/DNS/NTP/ICMP from the router and nothing
+              # else (no ssh, no Kea sockets, ...).
+              restrictRouterAccess = true;
             };
           };
         };

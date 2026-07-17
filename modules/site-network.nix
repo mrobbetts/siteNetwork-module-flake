@@ -195,26 +195,6 @@ in
         description = "The name of the WAN-side interface.";
       };
 
-      wanOpenTCPPorts = mkOption {
-        type = types.listOf (types.either types.port types.str);
-        default = [];
-        example = [ "ssh" "https" 22000 ];
-        description = ''
-          TCP ports (numbers, or service names from /etc/services) accepted on
-          the WAN interface.
-        '';
-      };
-
-      wanOpenUDPPorts = mkOption {
-        type = types.listOf (types.either types.port types.str);
-        default = [];
-        example = [ 51820 ];
-        description = ''
-          UDP ports (numbers, or service names from /etc/services) accepted on
-          the WAN interface, e.g. a WireGuard listen port.
-        '';
-      };
-
       networkDefs = mkOption {
         default = {};
         description = ''
@@ -227,6 +207,17 @@ in
           `networks` maps names to interface definitions, keyed by `kind`
           ("eth", "vlan" or "wireguard"). VLANs are defined within the
           `vlans` attribute of the physical interface that carries them.
+
+          Any network may declare `openTCPPorts` / `openUDPPorts` (numbers, or
+          service names from /etc/services): traffic to the router on those
+          ports is accepted on that interface. This is chiefly useful on the
+          WAN interface, since internal networks may reach the router anyway.
+
+          An internal network may additionally set `restrictRouterAccess =
+          true`: instead of blanket access to the router, its clients may then
+          reach only a baseline of router services (DHCP, DNS, NTP, ICMP
+          echo) plus whatever `openTCPPorts` / `openUDPPorts` the network
+          declares. Everything else to the router is dropped.
         '';
         example = literalExpression ''
           {
@@ -237,6 +228,8 @@ in
                 kind = "eth";
                 macAddress = "02:00:00:83:00:01";
                 description = "ISP uplink";
+                openTCPPorts = [ "ssh" "https" ];
+                openUDPPorts = [ 51820 ];
                 networkdNetworkExtras = {
                   networkConfig.DHCP = "ipv4";
                 };
@@ -260,6 +253,8 @@ in
                     ip  = 30;
                     description = "IoT devices; may not initiate anywhere";
                     mayInitiateWith = { };
+                    # Only DHCP/DNS/NTP/ICMP on the router, nothing else:
+                    restrictRouterAccess = true;
                   };
                 };
               };
@@ -311,11 +306,33 @@ in
         let
           enquote = n: ''"${n}"'';
 
-          vlanIfNames      = toIfNameList allVlans;
           wireguardIfNames = toIfNameList wireguardNetworks;
 
           ifNameSet = names: builtins.concatStringsSep ", " (map enquote names);
           portSet   = ports: builtins.concatStringsSep ", " (map toString ports);
+
+          # Internal networks are either unrestricted (blanket access to the
+          # router, the default) or restricted (baseline services + declared
+          # open ports only).
+          isRestricted = v: v.restrictRouterAccess or false;
+          unrestrictedVlanIfNames      = toIfNameList (filterAttrs (n: v: !isRestricted v) allVlans);
+          unrestrictedWireguardIfNames = toIfNameList (filterAttrs (n: v: !isRestricted v) wireguardNetworks);
+          restrictedNetworks           = filterAttrs (n: v: isRestricted v) (allVlans // wireguardNetworks);
+
+          toRestrictedBaseRules = n: v: ''
+            # Baseline router services for restricted network ${n}
+            iifname "${toIfName n v}" udp dport { 67, 53, 123 } accept comment "DHCP/DNS/NTP from ${n}"
+            iifname "${toIfName n v}" tcp dport { 53 } accept comment "DNS (TCP) from ${n}"
+          '';
+
+          # Input-chain accept rules for a network's declared open ports.
+          toOpenPortRules = n: v:
+            optionalString ((v.openTCPPorts or []) != []) ''
+              iifname "${toIfName n v}" tcp dport { ${portSet v.openTCPPorts} } accept comment "Open TCP ports on ${n}"
+            ''
+            + optionalString ((v.openUDPPorts or []) != []) ''
+              iifname "${toIfName n v}" udp dport { ${portSet v.openUDPPorts} } ct state new accept comment "Open UDP ports on ${n}"
+            '';
 
           toInterSubnetFWRule = n: v:
             if v.mayInitiateWith != {} then ''
@@ -338,25 +355,25 @@ in
               type filter hook input priority 0;
               policy drop;
 
-              # Allow internal networks to access the router
-              iifname { lo, ${ifNameSet vlanIfNames} } counter accept comment "Allow internal networks to access the router"
-              ${optionalString (wireguardIfNames != []) ''
-              iifname { ${ifNameSet wireguardIfNames} } counter accept comment "Allow wireguard networks to access the router"
+              # Allow all returning traffic (and drop everything unsolicited
+              # that no rule below accepts)
+              ct state { established, related } counter accept
+
+              # Allow unrestricted internal networks full access to the router
+              iifname { ${ifNameSet ([ "lo" ] ++ unrestrictedVlanIfNames)} } counter accept comment "Allow internal networks to access the router"
+              ${optionalString (unrestrictedWireguardIfNames != []) ''
+              iifname { ${ifNameSet unrestrictedWireguardIfNames} } counter accept comment "Allow wireguard networks to access the router"
               ''}
+
+              # Restricted internal networks may reach baseline router
+              # services only (plus any declared open ports, below).
+              ${builtins.concatStringsSep "\n    " (mapAttrsToList toRestrictedBaseRules restrictedNetworks)}
 
               # icmp
               icmp type echo-request accept
 
-              # Accept WAN traffic on specific ports.
-              ${optionalString (cfg.wanOpenTCPPorts != []) ''
-              iifname "${cfg.wanIF}" tcp dport { ${portSet cfg.wanOpenTCPPorts} } accept
-              ''}
-              ${optionalString (cfg.wanOpenUDPPorts != []) ''
-              iifname "${cfg.wanIF}" udp dport { ${portSet cfg.wanOpenUDPPorts} } ct state new accept
-              ''}
-
-              # Allow returning traffic from wan and drop everything else
-              iifname "${cfg.wanIF}" ct state { established, related } counter accept
+              # Accept traffic on each interface's declared open ports.
+              ${builtins.concatStringsSep "\n    " (mapAttrsToList toOpenPortRules (cfg.networkDefs.networks // allVlans))}
             }
 
             chain forward {

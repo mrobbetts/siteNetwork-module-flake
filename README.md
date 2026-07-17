@@ -5,7 +5,7 @@ A NixOS module for running a small multi-VLAN site (home/lab) router, generated 
 Given one `networkDefs` attrset describing your physical interfaces, VLANs and WireGuard networks, the module produces:
 
 - **systemd-networkd** links, netdevs and networks (interface renaming by MAC, VLAN netdevs, addressing, static ARP neighbors),
-- an **nftables** ruleset implementing the inter-VLAN `mayInitiateWith` policy, WAN input filtering and NAT masquerading,
+- an **nftables** ruleset implementing the inter-VLAN `mayInitiateWith` policy, per-interface open ports (`openTCPPorts` / `openUDPPorts`, chiefly for the WAN uplink), opt-in per-network router hardening (`restrictRouterAccess = true` limits a network to DHCP/DNS/NTP/ICMP on the router plus its declared open ports) and NAT masquerading,
 - **Kea DHCPv4** subnets per VLAN, with static reservations and DDNS,
 - **BIND** forward zones per VLAN plus a single reverse (`in-addr.arpa`) zone covering the whole site, updated by Kea's DDNS.
 
@@ -24,8 +24,6 @@ Given one `networkDefs` attrset describing your physical interfaces, VLANs and W
           networking.siteNetwork = {
             enable = true;
             siteName = "home.arpa";
-            wanOpenTCPPorts = [ "ssh" "https" ];
-            wanOpenUDPPorts = [ 51820 ];
             networkDefs = { /* see example/configuration.nix */ };
           };
         }
