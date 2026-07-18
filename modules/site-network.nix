@@ -408,8 +408,6 @@ in
     services = {
 
       kea = {
-        ctrl-agent.enable = false;
-
         dhcp4 = {
           enable = true;
           settings = {
