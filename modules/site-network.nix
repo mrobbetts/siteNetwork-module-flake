@@ -218,6 +218,12 @@ in
           reach only a baseline of router services (DHCP, DNS, NTP, ICMP
           echo) plus whatever `openTCPPorts` / `openUDPPorts` the network
           declares. Everything else to the router is dropped.
+
+          A VLAN may declare `staticRecords`: a list of
+          `{ name; type; value; }` appended to its forward zone as declared
+          DNS records — chiefly role names (CNAMEs) that outlive any one
+          host. Values follow zone-file semantics: relative to the zone
+          origin unless they end with a dot.
         '';
         example = literalExpression ''
           {
@@ -562,6 +568,13 @@ in
           forwardZone = n: v: networks:
           let
             router = routerAddressIn v.ip;
+
+            # Declared (static) records for this vlan's zone, rendered one per
+            # line. Values follow zone-file semantics: relative to the zone
+            # origin unless they end with a dot.
+            staticRecords = concatStrings (map (r:
+              "${padWithSpacesToLength 14 r.name}IN      ${padWithSpacesToLength 8 r.type}${r.value}\n"
+            ) (v.staticRecords or []));
           in
           {
             # Addresses on this subnet may be resolved only by hosts on this
@@ -584,7 +597,7 @@ in
               ns1           IN      A       ${router}
               gateway       IN      A       ${router}
               ${padWithSpacesToLength 14 hostname}IN      A       ${router}
-            '';
+              ${staticRecords}'';
             extraConfig = ''
               allow-update { 127.0.0.0/24; };
               journal "/run/named/${n}.${cfg.siteName}.jnl";
