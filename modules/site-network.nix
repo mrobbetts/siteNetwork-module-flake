@@ -159,6 +159,72 @@ let
       vlan = toIfNameList (v.vlans or {});
     } (v.networkdNetworkExtras or {}));
 
+  # --- DNS zones: declarative bases installed into a mutable home -----------
+  # BIND treats a DDNS zone as a live database: it appends a journal beside
+  # the master file and dumps the merged zone back into it (shutdown, rndc
+  # sync), so the master cannot live in the store. Each zone's declared base
+  # is installed into /var/lib/named by bind's preStart, guarded by a pristine
+  # stash (.base): only when the DECLARED content changes is the live file
+  # replaced and the journal dropped. Dynamic (kea-DDNS) records thus survive
+  # restarts and reboots, and zone edits reset them deliberately instead of
+  # corrupting the journal ("journal rollforward failed: not exact").
+  namedStateDir = "/var/lib/named";
+
+  siteZones =
+  let
+    # A forward zone for the vlan `{n, v}`.
+    forwardZone = n: v:
+    let
+      router = routerAddressIn v.ip;
+
+      # Declared (static) records for this vlan's zone, rendered one per
+      # line. Values follow zone-file semantics: relative to the zone
+      # origin unless they end with a dot.
+      staticRecords = concatStrings (map (r:
+        "${padWithSpacesToLength 14 r.name}IN      ${padWithSpacesToLength 8 r.type}${r.value}\n"
+      ) (v.staticRecords or []));
+    in
+    {
+      # Addresses on this subnet may be resolved only by hosts on this
+      # network, and hosts on those networks allowed to initiate with us.
+      allowQuery = [ "127.0.0.0/24" ] ++ (map networkNameToPrettySubnet ([n] ++ initiatorListFor n lanVlans));
+      body = ''
+        $TTL 10m   ; 600 secs default TTL: record changes propagate quickly
+        $ORIGIN ${n}.${cfg.siteName}.
+        @             IN      SOA   ns1.${n}.${cfg.siteName}. hostmaster.${n}.${cfg.siteName}. (
+                                2003080801 ; se = serial number
+                                12h        ; ref = refresh
+                                15m        ; ret = update retry
+                                3w         ; ex = expiry
+                                5m         ; min = minimum, and negative-answer TTL
+                              )
+                      IN      NS      ns1.${n}.${cfg.siteName}.
+                      IN      A       ${router}
+        ns1           IN      A       ${router}
+        gateway       IN      A       ${router}
+        ${padWithSpacesToLength 14 hostname}IN      A       ${router}
+        ${staticRecords}'';
+    };
+
+    # A single reverse zone covering the whole site's address space.
+    reverseZone = {
+      allowQuery = [ "127.0.0.0/24" ];
+      body = ''
+        $TTL 10m   ; 600 secs default TTL: record changes propagate quickly
+        ${reverseZoneLabel}.     IN      SOA   ns1.${cfg.siteName}. hostmaster.${cfg.siteName}. (
+                                2003080801 ; se = serial number
+                                12h        ; ref = refresh
+                                15m        ; ret = update retry
+                                3w         ; ex = expiry
+                                5m         ; min = minimum, and negative-answer TTL
+                              )
+                      IN      NS      ns1.${cfg.siteName}.
+      '';
+    };
+  in
+    listToAttrs (mapAttrsToList (n: v: nameValuePair "${n}.${cfg.siteName}" (forwardZone n v)) lanVlans)
+    // { "${reverseZoneLabel}" = reverseZone; };
+
 in
 {
 
@@ -294,6 +360,24 @@ in
 
       # Kea DDNS talks to BIND; make sure BIND is up first.
       services = {
+        # Install each zone's declared base into the mutable zone home; see
+        # the siteZones comment. Runs before bind starts, as root.
+        bind.preStart = mkAfter ''
+          ${pkgs.coreutils}/bin/install -d -m 0770 -o named -g named ${namedStateDir}
+          ${concatStrings (mapAttrsToList (zname: z:
+          let
+            src = pkgs.writeText "${zname}.zone" z.body;
+            dst = "${namedStateDir}/${zname}.zone";
+          in ''
+            if ! ${pkgs.diffutils}/bin/cmp -s ${src} ${dst}.base 2>/dev/null; then
+              echo "siteNetwork: zone ${zname}: declared base changed; installing fresh copy (journal reset)"
+              ${pkgs.coreutils}/bin/rm -f ${dst} ${dst}.jnl
+              ${pkgs.coreutils}/bin/install -m 0644 -o named -g named ${src} ${dst}
+              ${pkgs.coreutils}/bin/install -m 0644 -o named -g named ${src} ${dst}.base
+            fi
+          '') siteZones)}
+        '';
+
         kea-dhcp4-server.after        = [ "bind.service" ];
         kea-dhcp4-server.requires     = [ "bind.service" ];
         kea-dhcp-ddns-server.after    = [ "bind.service" ];
@@ -562,73 +646,15 @@ in
             inet 127.0.0.1 port 8053 allow { 127.0.0.1; };
           };
         '';
-        zones =
-        let
-          # A forward zone for the vlan `{n, v}`.
-          forwardZone = n: v: networks:
-          let
-            router = routerAddressIn v.ip;
-
-            # Declared (static) records for this vlan's zone, rendered one per
-            # line. Values follow zone-file semantics: relative to the zone
-            # origin unless they end with a dot.
-            staticRecords = concatStrings (map (r:
-              "${padWithSpacesToLength 14 r.name}IN      ${padWithSpacesToLength 8 r.type}${r.value}\n"
-            ) (v.staticRecords or []));
-          in
-          {
-            # Addresses on this subnet may be resolved only by hosts on this
-            # network, and hosts on those networks allowed to initiate with us.
-            allowQuery = [ "127.0.0.0/24" ] ++ (map networkNameToPrettySubnet ([n] ++ initiatorListFor n networks));
-
-            master = true;
-            file = pkgs.writeText "db.${n}.${cfg.siteName}.zone" ''
-              $TTL 2d    ; 172800 secs default TTL for zone
-              $ORIGIN ${n}.${cfg.siteName}.
-              @             IN      SOA   ns1.${n}.${cfg.siteName}. hostmaster.${n}.${cfg.siteName}. (
-                                      2003080801 ; se = serial number
-                                      12h        ; ref = refresh
-                                      15m        ; ret = update retry
-                                      3w         ; ex = expiry
-                                      3h         ; min = minimum
-                                    )
-                            IN      NS      ns1.${n}.${cfg.siteName}.
-                            IN      A       ${router}
-              ns1           IN      A       ${router}
-              gateway       IN      A       ${router}
-              ${padWithSpacesToLength 14 hostname}IN      A       ${router}
-              ${staticRecords}'';
-            extraConfig = ''
-              allow-update { 127.0.0.0/24; };
-              journal "/run/named/${n}.${cfg.siteName}.jnl";
-            '';
-          };
-
-          # A single reverse zone covering the whole site's address space.
-          reverseZone = {
-            allowQuery = [ "127.0.0.0/24" ];
-            master = true;
-            file = pkgs.writeText "${reverseZoneLabel}.zone" ''
-              $TTL 2d    ; 172800 secs default TTL for zone
-              ${reverseZoneLabel}.     IN      SOA   ns1.${cfg.siteName}. hostmaster.${cfg.siteName}. (
-                                      2003080801 ; se = serial number
-                                      12h        ; ref = refresh
-                                      15m        ; ret = update retry
-                                      3w         ; ex = expiry
-                                      3h         ; min = minimum
-                                    )
-                            IN      NS      ns1.${cfg.siteName}.
-            '';
-            extraConfig = ''
-              allow-update { 127.0.0.0/24; };
-              journal "/run/named/${reverseZoneLabel}.jnl";
-            '';
-          };
-
-          toForwardZone = networks: n: v: nameValuePair "${n}.${cfg.siteName}" (forwardZone n v networks);
-        in
-          listToAttrs (mapAttrsToList (toForwardZone lanVlans) lanVlans)
-          // { "${reverseZoneLabel}" = reverseZone; };
+        zones = mapAttrs (zname: z: {
+          inherit (z) allowQuery;
+          master = true;
+          file = "${namedStateDir}/${zname}.zone";
+          extraConfig = ''
+            allow-update { 127.0.0.0/24; };
+            max-journal-size 2m;
+          '';
+        }) siteZones;
       };
     };
   };
