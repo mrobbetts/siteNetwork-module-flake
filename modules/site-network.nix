@@ -222,8 +222,9 @@ let
       '';
     };
   in
-    listToAttrs (mapAttrsToList (n: v: nameValuePair "${n}.${cfg.siteName}" (forwardZone n v)) lanVlans)
-    // { "${reverseZoneLabel}" = reverseZone; };
+    mapAttrs (zname: z: z // { source = pkgs.writeText "${zname}.zone" z.body; })
+      (listToAttrs (mapAttrsToList (n: v: nameValuePair "${n}.${cfg.siteName}" (forwardZone n v)) lanVlans)
+       // { "${reverseZoneLabel}" = reverseZone; });
 
 in
 {
@@ -366,7 +367,7 @@ in
           ${pkgs.coreutils}/bin/install -d -m 0770 -o named -g named ${namedStateDir}
           ${concatStrings (mapAttrsToList (zname: z:
           let
-            src = pkgs.writeText "${zname}.zone" z.body;
+            src = z.source;
             dst = "${namedStateDir}/${zname}.zone";
           in ''
             if ! ${pkgs.diffutils}/bin/cmp -s ${src} ${dst}.base 2>/dev/null; then
@@ -646,6 +647,13 @@ in
             inet 127.0.0.1 port 8053 allow { 127.0.0.1; };
           };
         '';
+        # The build-time named-checkconf -z loads zone files; patch the check
+        # copy to read the store sources, since /var/lib/named exists only on
+        # the host. This validates declared zone content at build time.
+        preCheckConfig = concatStrings (mapAttrsToList (zname: z: ''
+          sed -i 's|"${namedStateDir}/${zname}.zone"|"${z.source}"|' $target
+        '') siteZones);
+
         zones = mapAttrs (zname: z: {
           inherit (z) allowQuery;
           master = true;
