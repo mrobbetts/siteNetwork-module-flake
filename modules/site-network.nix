@@ -361,10 +361,13 @@ in
 
       # Kea DDNS talks to BIND; make sure BIND is up first.
       services = {
+        # systemd creates ${namedStateDir} owned by the unit's user (named)
+        # before the sandbox assembles, and makes it writable within it.
+        bind.serviceConfig.StateDirectory = "named";
+
         # Install each zone's declared base into the mutable zone home; see
-        # the siteZones comment. Runs before bind starts, as root.
+        # the siteZones comment. Runs before bind starts, as the unit's user.
         bind.preStart = mkAfter ''
-          ${pkgs.coreutils}/bin/install -d -m 0770 -o named -g named ${namedStateDir}
           ${concatStrings (mapAttrsToList (zname: z:
           let
             src = z.source;
@@ -373,8 +376,8 @@ in
             if ! ${pkgs.diffutils}/bin/cmp -s ${src} ${dst}.base 2>/dev/null; then
               echo "siteNetwork: zone ${zname}: declared base changed; installing fresh copy (journal reset)"
               ${pkgs.coreutils}/bin/rm -f ${dst} ${dst}.jnl
-              ${pkgs.coreutils}/bin/install -m 0644 -o named -g named ${src} ${dst}
-              ${pkgs.coreutils}/bin/install -m 0644 -o named -g named ${src} ${dst}.base
+              ${pkgs.coreutils}/bin/install -m 0644 ${src} ${dst}
+              ${pkgs.coreutils}/bin/install -m 0644 ${src} ${dst}.base
             fi
           '') siteZones)}
         '';
